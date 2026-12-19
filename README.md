@@ -27,7 +27,7 @@ This folder is the whole server: drop it in a new (private) repo and deploy to R
 4. Service → **Volumes** → add a volume, mount path `/data` (so keys survive redeploys).
 5. Service → **Settings → Networking → Generate Domain**.
 6. Open `https://<domain>/health` → expect `{"ok":true,...}`.
-7. The app already points at `https://isonet-production.up.railway.app`
+7. The app already points at `https://isoonet-production.up.railway.app`
    (`config/license.json`). If your new domain differs, change `serverUrl` there and rebuild the exe.
 
 ## Do NOT push
