@@ -1,0 +1,13 @@
+{
+  "name": "isonet-license-server",
+  "version": "1.0.0",
+  "description": "/ISONET license + key-auth server (standalone, Railway-ready)",
+  "main": "index.js",
+  "bin": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "build:exe": "pkg . --targets node18-win-x64 --output isonet-server.exe"
+  },
+  "pkg": { "assets": ["signing-key.pem"] },
+  "engines": { "node": ">=18" }
+}
