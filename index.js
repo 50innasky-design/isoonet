@@ -1,0 +1,199 @@
+'use strict';
+/* /!sonet license server — zero dependencies, Node 18+ */
+const http = require('http');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const PORT = process.env.PORT || 8787;
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'change-me-admin-token';
+const OWNER_PASSWORD = process.env.OWNER_PASSWORD || 'owner-local-pass';
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+const GRACE_DAYS = Number(process.env.GRACE_DAYS || 7);
+const IP_LOG_MAX = 25;
+
+let PRIV_PEM = process.env.SIGNING_KEY;
+if (PRIV_PEM) PRIV_PEM = PRIV_PEM.replace(/\\n/g, '\n');
+else { try { PRIV_PEM = fs.readFileSync(path.join(__dirname, 'signing-key.pem'), 'utf8'); } catch { console.error('No signing key. Set SIGNING_KEY or add server/signing-key.pem'); process.exit(1); } }
+const PRIV = crypto.createPrivateKey(PRIV_PEM);
+
+let db = { keys: {}, tickets: [] };
+try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch {}
+if (!db.tickets) db.tickets = [];
+let saveTimer = null;
+function save() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); } catch (e) { console.error('save failed', e.message); } }, 200); }
+
+/* rate limiting */
+const ipHits = new Map(), keyFails = new Map(), loginFails = new Map();
+function rateLimited(ip) { const now = Date.now(), arr = (ipHits.get(ip) || []).filter((t) => now - t < 60000); arr.push(now); ipHits.set(ip, arr); return arr.length > 40; }
+function keyCooling(key) { const f = keyFails.get(key); return f && f.until > Date.now() ? Math.ceil((f.until - Date.now()) / 1000) : 0; }
+function noteFail(key) { const f = keyFails.get(key) || { n: 0, until: 0 }; f.n++; if (f.n >= 5) f.until = Date.now() + Math.min(15 * 60000, 1000 * 2 ** (f.n - 4)); keyFails.set(key, f); }
+function clearFail(key) { keyFails.delete(key); }
+
+/* owner sessions */
+const sessions = new Map(); // token -> exp
+function newSession() { const t = crypto.randomBytes(24).toString('base64url'); sessions.set(t, Date.now() + 2 * 3600000); return t; }
+function validSession(t) { const e = sessions.get(t); if (!e) return false; if (e < Date.now()) { sessions.delete(t); return false; } return true; }
+function adminAuth(req) { if (req.headers['x-admin-token'] === ADMIN_TOKEN) return true; const t = req.headers['x-owner-token']; return t && validSession(t); }
+
+/* staff sessions (staff key -> token) */
+const staffSessions = new Map();
+function newStaffSession(key) { const t = crypto.randomBytes(24).toString('base64url'); staffSessions.set(t, { exp: Date.now() + 2 * 3600000, key }); return t; }
+function validStaff(t) { const s = staffSessions.get(t); if (!s) return null; if (s.exp < Date.now()) { staffSessions.delete(t); return null; } return s; }
+function staffAuth(req) { if (adminAuth(req)) return true; const t = req.headers['x-staff-token']; return !!(t && validStaff(t)); }
+const ONLINE_MS = 150000;
+
+function sign(obj) { const payload = Buffer.from(JSON.stringify(obj)).toString('base64url'); const sig = crypto.sign(null, Buffer.from(payload), PRIV).toString('base64url'); return { payload, sig }; }
+function send(res, code, obj) { const b = JSON.stringify(obj); res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(b); }
+function body(req) { return new Promise((resolve) => { let d = ''; req.on('data', (c) => { d += c; if (d.length > 2e5) req.destroy(); }); req.on('end', () => { try { resolve(JSON.parse(d || '{}')); } catch { resolve({}); } }); }); }
+const hwidOk = (h) => typeof h === 'string' && /^[a-f0-9]{16,64}$/i.test(h);
+function makeKey() { const grp = () => crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, 4); return `SONET-${grp()}-${grp()}-${grp()}-${grp()}`; }
+
+function logIp(rec, ip, action) {
+  rec.lastIp = ip; rec.lastSeen = Date.now();
+  rec.ipLog = rec.ipLog || [];
+  const last = rec.ipLog[rec.ipLog.length - 1];
+  if (!last || last.ip !== ip || Date.now() - last.t > 300000) { rec.ipLog.push({ ip, t: Date.now(), action }); if (rec.ipLog.length > IP_LOG_MAX) rec.ipLog.shift(); }
+}
+
+function validate(key, hwid, ip, bind) {
+  const rec = db.keys[key];
+  if (!rec) return { code: 404, body: { ok: false, error: 'invalid_key', message: 'This key is not recognized.' } };
+  if (rec.revoked) return { code: 403, body: { ok: false, error: 'revoked', message: 'This key has been revoked.' } };
+  if (rec.expiresAt && Date.now() > rec.expiresAt) return { code: 403, body: { ok: false, error: 'expired', message: 'This key has expired.' } };
+  if (rec.hwid && rec.hwid !== hwid) return { code: 409, body: { ok: false, error: 'hwid_mismatch', message: 'This key is already in use on another machine.' } };
+  if (!rec.hwid) { if (!bind) return { code: 428, body: { ok: false, error: 'not_activated', message: 'This key is not activated yet.' } }; rec.hwid = hwid; rec.hwidBoundAt = Date.now(); rec.activations = (rec.activations || 0) + 1; }
+  logIp(rec, ip, bind ? 'activate' : 'launch'); save(); clearFail(key);
+  const role = rec.role || 'member';
+  const features = rec.features || { discordLookup: false };
+  const exp = Date.now() + GRACE_DAYS * 86400000;
+  const signed = sign({ key, hwid, plan: rec.plan || 'standard', role, features, iat: Date.now(), exp });
+  return { code: 200, body: { ok: true, plan: rec.plan || 'standard', role, features, graceUntil: exp, ...signed } };
+}
+
+const server = http.createServer(async (req, res) => {
+  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim().replace(/^::ffff:/, '');
+  const url = new URL(req.url, 'http://x');
+  res.setHeader('access-control-allow-origin', '*');
+  res.setHeader('access-control-allow-headers', 'content-type, x-admin-token, x-owner-token, x-staff-token');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+  if (url.pathname === '/health') return send(res, 200, { ok: true, service: 'sonet-license', keys: Object.keys(db.keys).length });
+
+  if ((url.pathname === '/activate' || url.pathname === '/verify') && req.method === 'POST') {
+    if (rateLimited(ip)) return send(res, 429, { ok: false, error: 'rate', message: 'Too many requests. Slow down.' });
+    const b = await body(req);
+    const key = String(b.key || '').trim().toUpperCase(), hwid = String(b.hwid || '').trim();
+    if (!key || !hwidOk(hwid)) return send(res, 400, { ok: false, error: 'bad_request', message: 'Enter a valid key.' });
+    const cool = keyCooling(key);
+    if (cool) return send(res, 429, { ok: false, error: 'cooldown', retryAfter: cool, message: `Too many attempts. Wait ${cool}s.` });
+    const r = validate(key, hwid, ip, url.pathname === '/activate');
+    if (!r.body.ok && (r.body.error === 'invalid_key' || r.body.error === 'hwid_mismatch')) noteFail(key);
+    return send(res, r.code, r.body);
+  }
+
+  /* owner login (password -> session token) */
+  if (url.pathname === '/owner/login' && req.method === 'POST') {
+    const lf = loginFails.get(ip) || { n: 0, until: 0 };
+    if (lf.until > Date.now()) return send(res, 429, { ok: false, message: `Locked. Wait ${Math.ceil((lf.until - Date.now()) / 1000)}s.`, until: lf.until });
+    const b = await body(req);
+    if (String(b.password || '') === OWNER_PASSWORD) { loginFails.delete(ip); return send(res, 200, { ok: true, token: newSession() }); }
+    lf.n++; if (lf.n >= 5) lf.until = Date.now() + Math.min(15 * 60000, 20000 * 2 ** (lf.n - 5));
+    loginFails.set(ip, lf);
+    return send(res, 401, { ok: false, message: 'Wrong password.', until: lf.until || 0 });
+  }
+
+  if (url.pathname.startsWith('/admin/')) {
+    if (!adminAuth(req)) return send(res, 401, { ok: false, error: 'unauthorized' });
+    if (url.pathname === '/admin/keys' && req.method === 'GET') return send(res, 200, { ok: true, keys: Object.entries(db.keys).map(([k, v]) => ({ key: k, ...v })) });
+    if (url.pathname === '/admin/create' && req.method === 'POST') {
+      const b = await body(req);
+      const count = Math.min(500, Math.max(1, Number(b.count) || 1));
+      const plan = String(b.plan || 'standard').slice(0, 24);
+      const role = ['member', 'staff'].includes(b.role) ? b.role : 'member';
+      const note = String(b.note || '').slice(0, 120);
+      const features = { discordLookup: !!(b.features && b.features.discordLookup) };
+      const expiresAt = b.expiresInDays ? Date.now() + Number(b.expiresInDays) * 86400000 : null;
+      const made = [];
+      for (let i = 0; i < count; i++) { let k; do { k = makeKey(); } while (db.keys[k]); db.keys[k] = { created: Date.now(), plan, role, note, features, revoked: false, hwid: null, expiresAt, activations: 0, ipLog: [] }; made.push(k); }
+      save(); return send(res, 200, { ok: true, created: made });
+    }
+    const act = { '/admin/revoke': (r) => (r.revoked = true), '/admin/unrevoke': (r) => (r.revoked = false), '/admin/reset-hwid': (r) => { r.hwid = null; r.hwidBoundAt = null; } };
+    if (act[url.pathname] && req.method === 'POST') { const b = await body(req); const k = String(b.key || '').toUpperCase(); if (!db.keys[k]) return send(res, 404, { ok: false }); act[url.pathname](db.keys[k]); save(); return send(res, 200, { ok: true }); }
+    if (url.pathname === '/admin/set' && req.method === 'POST') { const b = await body(req); const k = String(b.key || '').toUpperCase(); const r = db.keys[k]; if (!r) return send(res, 404, { ok: false }); if (b.role && ['member', 'staff'].includes(b.role)) r.role = b.role; if (b.features) r.features = { discordLookup: !!b.features.discordLookup }; if (b.plan) r.plan = String(b.plan).slice(0, 24); save(); return send(res, 200, { ok: true }); }
+    if (url.pathname === '/admin/delete' && req.method === 'POST') { const b = await body(req); delete db.keys[String(b.key || '').toUpperCase()]; save(); return send(res, 200, { ok: true }); }
+    return send(res, 404, { ok: false, error: 'not_found' });
+  }
+
+  /* presence heartbeat (keeps "who's online" fresh) */
+  if (url.pathname === '/presence' && req.method === 'POST') {
+    const b = await body(req); const key = String(b.key || '').toUpperCase(); const h = String(b.hwid || '');
+    const rec = db.keys[key];
+    if (rec && !rec.revoked && rec.hwid === h) { rec.lastSeen = Date.now(); save(); return send(res, 200, { ok: true }); }
+    return send(res, 200, { ok: false });
+  }
+
+  /* user support tickets */
+  if (url.pathname === '/ticket/create' && req.method === 'POST') {
+    const b = await body(req); const key = String(b.key || '').toUpperCase(); const h = String(b.hwid || '');
+    const rec = db.keys[key];
+    if (!rec || rec.revoked || rec.hwid !== h) return send(res, 401, { ok: false, message: 'Activate /!sonet first.' });
+    const subject = String(b.subject || '').slice(0, 120).trim(); const message = String(b.message || '').slice(0, 2000).trim();
+    if (!subject || !message) return send(res, 400, { ok: false, message: 'Add a subject and a message.' });
+    if (db.tickets.filter((t) => t.key === key && t.status !== 'closed').length >= 5) return send(res, 429, { ok: false, message: 'You already have several open tickets.' });
+    const t = { id: crypto.randomBytes(5).toString('hex'), key, subject, message, status: 'open', replies: [], createdAt: Date.now(), updatedAt: Date.now() };
+    db.tickets.push(t); if (db.tickets.length > 2000) db.tickets.shift(); save();
+    return send(res, 200, { ok: true, id: t.id });
+  }
+  if (url.pathname === '/ticket/mine' && req.method === 'POST') {
+    const b = await body(req); const key = String(b.key || '').toUpperCase(); const h = String(b.hwid || '');
+    const rec = db.keys[key]; if (!rec || rec.hwid !== h) return send(res, 401, { ok: false });
+    return send(res, 200, { ok: true, tickets: db.tickets.filter((t) => t.key === key).slice(-50).reverse() });
+  }
+
+  /* staff session: a valid, activated staff key unlocks the console */
+  if (url.pathname === '/staff/session' && req.method === 'POST') {
+    const b = await body(req); const key = String(b.key || '').toUpperCase(); const h = String(b.hwid || '');
+    const rec = db.keys[key];
+    if (!rec || rec.revoked || rec.hwid !== h) return send(res, 401, { ok: false, message: 'Not authorized.' });
+    if (rec.role !== 'staff') return send(res, 403, { ok: false, message: 'This key is not a staff key.' });
+    return send(res, 200, { ok: true, token: newStaffSession(key), role: rec.role });
+  }
+
+  if (url.pathname.startsWith('/staff/')) {
+    if (!staffAuth(req)) return send(res, 401, { ok: false, error: 'unauthorized' });
+    const now = Date.now();
+    if (url.pathname === '/staff/online' && req.method === 'GET') {
+      const online = Object.entries(db.keys).filter(([, v]) => v.hwid && v.lastSeen && now - v.lastSeen < ONLINE_MS)
+        .map(([k, v]) => ({ key: k, plan: v.plan || 'standard', role: v.role || 'member', lastIp: v.lastIp || '', lastSeen: v.lastSeen })).sort((a, b) => b.lastSeen - a.lastSeen);
+      return send(res, 200, { ok: true, online, total: Object.keys(db.keys).length, inUse: Object.values(db.keys).filter((v) => v.hwid).length });
+    }
+    if (url.pathname === '/staff/keys' && req.method === 'GET') {
+      const keys = Object.entries(db.keys).map(([k, v]) => ({ key: k, plan: v.plan || 'standard', role: v.role || 'member', revoked: !!v.revoked, bound: !!v.hwid, activations: v.activations || 0, lastIp: v.lastIp || '', lastSeen: v.lastSeen || 0, online: !!(v.hwid && v.lastSeen && now - v.lastSeen < ONLINE_MS) }));
+      return send(res, 200, { ok: true, keys });
+    }
+    if (url.pathname === '/staff/create' && req.method === 'POST') {
+      const b = await body(req);
+      const count = Math.min(100, Math.max(1, Number(b.count) || 1));
+      const plan = String(b.plan || 'standard').slice(0, 24);
+      const role = ['member', 'staff'].includes(b.role) ? b.role : 'member';
+      const expiresAt = b.expiresInDays ? Date.now() + Number(b.expiresInDays) * 86400000 : null;
+      const made = [];
+      for (let i = 0; i < count; i++) { let k; do { k = makeKey(); } while (db.keys[k]); db.keys[k] = { created: Date.now(), plan, role, note: 'staff-made', features: { discordLookup: false }, revoked: false, hwid: null, expiresAt, activations: 0, ipLog: [] }; made.push(k); }
+      save(); return send(res, 200, { ok: true, created: made });
+    }
+    const sact = { '/staff/revoke': (r) => (r.revoked = true), '/staff/unrevoke': (r) => (r.revoked = false), '/staff/reset-hwid': (r) => { r.hwid = null; r.hwidBoundAt = null; } };
+    if (sact[url.pathname] && req.method === 'POST') { const b = await body(req); const k = String(b.key || '').toUpperCase(); if (!db.keys[k]) return send(res, 404, { ok: false }); sact[url.pathname](db.keys[k]); save(); return send(res, 200, { ok: true }); }
+    if (url.pathname === '/staff/tickets' && req.method === 'GET') return send(res, 200, { ok: true, tickets: db.tickets.slice(-200).reverse() });
+    if (url.pathname === '/staff/ticket-reply' && req.method === 'POST') {
+      const b = await body(req); const t = db.tickets.find((x) => x.id === String(b.id || '')); if (!t) return send(res, 404, { ok: false });
+      const text = String(b.text || '').slice(0, 2000).trim(); if (text) { t.replies.push({ from: 'staff', text, at: Date.now() }); t.status = 'answered'; t.updatedAt = Date.now(); save(); }
+      return send(res, 200, { ok: true });
+    }
+    if (url.pathname === '/staff/ticket-close' && req.method === 'POST') { const b = await body(req); const t = db.tickets.find((x) => x.id === String(b.id || '')); if (!t) return send(res, 404, { ok: false }); t.status = 'closed'; t.updatedAt = Date.now(); save(); return send(res, 200, { ok: true }); }
+    return send(res, 404, { ok: false, error: 'not_found' });
+  }
+
+  send(res, 404, { ok: false, error: 'not_found' });
+});
+
+server.listen(PORT, () => console.log(`/!sonet license server on :${PORT}`));
